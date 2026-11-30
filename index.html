@@ -782,6 +782,7 @@ function rmStatus(item) {
     // fallback for legacy records
     total = item.category==='Malt' ? (item.warehouseStock||0)+(item.breweryStock||0) : (item.stock||0);
   }
+  total = Math.round(total*1000)/1000; // strip float noise (97.80000000000001)
   // keep stock in sync
   item.stock = total;
   const pct = item.reorder>0 ? Math.min(100, Math.round(total/(item.reorder*4)*100)) : 0;
