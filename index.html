@@ -4927,6 +4927,7 @@ function openEditBatch(rmId, bi){
   // can't reliably identify WHICH batch row to commit the edit to. Falls
   // back to batch-no. matching in saveBatch() for any batch that predates
   // this field.
+  ensureBatchBid(b);
   document.getElementById('bm-bid').value=b._bid||'';
   document.getElementById('bm-rm-info').textContent='';
   document.getElementById('bm-batchno').value=b.batchNo||'';
@@ -5036,6 +5037,7 @@ function deleteBatch(rmId,bi){
 function openBatchTransfer(rmId,bi){
   const r=state.rawMaterials.find(x=>x.id===rmId);if(!r)return;
   const b=r.batches[bi];if(!b)return;
+  ensureBatchBid(b);   // lots saved without an id (e.g. received via a PO) would otherwise match the wrong lot sharing their batch no.
   document.getElementById('bt-rm-id').value=rmId;
   document.getElementById('bt-batch-idx').value=bi; // kept for backward compat, unused for commit
   document.getElementById('bt-orig-batchno').value=b.batchNo||'';
@@ -5508,6 +5510,7 @@ function savePO(){
       // full new qty, should be added so we don't double-count what the old
       // batch already held)
       r.batches.push({
+        _bid:'b'+Date.now().toString(36)+Math.random().toString(36).slice(2,8),
         batchNo, deliveryDate:po.deliveryDate||null, cost:item.unitCost||0, gstPct:item.gst||0,
         ...(isMalt?{warehouseQty:qtyDelta,breweryQty:0,extractLdk:item.extractLdk!=null?item.extractLdk:null}
           :isHops?{qty:qtyDelta,alphaAcid:item.alphaAcid!=null?item.alphaAcid:null}
