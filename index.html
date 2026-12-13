@@ -892,7 +892,8 @@ function renderBrewLog() {
 // (or adding one to an old PO) updates every cost that depends on it.
 const COST_FROM = '2026-09-01';          // batches brewed before this date are not costed
 const BC_SECTIONS = [['grains','Malt / grain'],['hops','Hops'],['boilAdd','Boil addition'],['yeast','Yeast'],['other','Other']];
-window._bcOpts = window._bcOpts || { gst:true, transport:true };
+window._bcOpts = window._bcOpts || { gst:true, transport:true, wastage:true };
+if (window._bcOpts.wastage === undefined) window._bcOpts.wastage = true;
 window._bcOpen = window._bcOpen || {};
 
 function poLineTransport(po, item) {
@@ -1025,6 +1026,22 @@ function renderBatchCost() {
   const transportRate = (opts.transport && costedLitres>0) ? transportTotal/costedLitres : 0;
   const allRows = logs.map(b => ({ b, c: batchCostSummary(b, opts, transportRate) }));
   const mode = window._bcPeriod === 'fy' ? 'fy' : 'month';
+  // Raw-material wastage: each month's (or FY's) logged wastage value is spread over the litres
+  // brewed in that same period and added to those batches' cost (GST added when "Include GST" is on).
+  const wValue = (w) => {
+    let v = w.value || 0;
+    if (opts.gst) { const rm = state.rawMaterials.find(x=>x.id===w.rmId); const lot = rm && (rm.batches||[]).find(x=>x._bid===w.bid); if (lot && lot.gstPct) v = (w.qty||0)*(lot.cost||0)*(1+lot.gstPct/100); }
+    return v;
+  };
+  const wasteBy = {}, litresBy = {};
+  (state.rmWastage||[]).forEach(w => { const k = bcPeriodOf(w.date, mode).key; wasteBy[k] = (wasteBy[k]||0) + wValue(w); });
+  allRows.forEach(({b,c}) => { if (c.vol>0) { const k = bcPeriodOf(b.date, mode).key; litresBy[k] = (litresBy[k]||0) + c.vol; } });
+  allRows.forEach(({b,c}) => {
+    const k = bcPeriodOf(b.date, mode).key;
+    c.wastage = (opts.wastage && c.vol>0 && litresBy[k]>0) ? (wasteBy[k]||0) / litresBy[k] * c.vol : 0;
+    c.total += c.wastage;
+    c.perL = c.vol>0 ? c.total/c.vol : null;
+  });
   // Period picker: every month / FY that has a brew, newest first. Defaults to the latest.
   const periodOpts = []; allRows.forEach(({b})=>{ const p = bcPeriodOf(b.date, mode); if (!periodOpts.some(o=>o.key===p.key)) periodOpts.push(p); });
   periodOpts.sort((a,b)=>b.key.localeCompare(a.key));
@@ -1051,7 +1068,7 @@ function renderBatchCost() {
     <div style="background:var(--text);color:var(--surface);border-radius:10px;padding:10px 16px;min-width:200px;">
       <div style="font-size:12px;opacity:0.75;">${selBeer!=null ? beerName(selBeer) : 'All brews'} · ${allN} batch${allN!==1?'es':''} · ${Math.round(allVol).toLocaleString('en-IN')} L</div>
       <div style="font-size:22px;font-weight:700;margin-top:2px;">${fmtInr(allCost/allVol)}<span style="font-size:12px;font-weight:500;opacity:0.75;"> /L</span></div>
-      <div style="font-size:11px;opacity:0.75;margin-top:1px;">${opts.transport ? 'Ingredients '+fmtInr((allCost-transportRate*allVol)/allVol)+'/L + common transport '+fmtInr(transportRate)+'/L' : 'Ingredients only'}</div>
+      <div style="font-size:11px;opacity:0.75;margin-top:1px;">${(()=>{ const wTot = sel.reduce((s,r)=>s+(r.c.wastage||0),0); const ing = (allCost - (opts.transport?transportRate*allVol:0) - wTot)/allVol; return 'Ingredients '+fmtInr(ing)+'/L'+(opts.transport?' + common transport '+fmtInr(transportRate)+'/L':'')+(opts.wastage&&wTot>0?' + wastage '+fmtInr(wTot/allVol)+'/L':''); })()}</div>
       <div style="font-size:11px;opacity:0.75;">${fmtInr(allCost,0)} total</div>
     </div>` : '';
   const beerCards = Object.keys(byBeer).map(k=>`
@@ -1072,7 +1089,7 @@ function renderBatchCost() {
           <td style="text-align:right;">${Math.round(l.qty*100)/100} ${l.unit}</td>
           <td style="text-align:right;">${fmtInr(l.goodsPer)}</td>
           <td style="text-align:right;font-weight:600;">${fmtInr(l.cost)}</td></tr>`).join('') || `<tr><td colspan="6" class="empty">No ingredients recorded on this brew.</td></tr>`}</tbody>
-        <tfoot><tr><td colspan="5" style="text-align:right;font-weight:700;">Ingredients</td><td style="text-align:right;font-weight:700;">${fmtInr(c.goods)}</td></tr>${opts.transport?`<tr><td colspan="5" style="text-align:right;color:var(--muted);">+ Common transport (${fmtInr(transportRate)}/L × ${c.vol} L)</td><td style="text-align:right;color:var(--muted);">${fmtInr(c.transport)}</td></tr><tr><td colspan="5" style="text-align:right;font-weight:700;">Total</td><td style="text-align:right;font-weight:700;">${fmtInr(c.total)}</td></tr>`:''}</tfoot>
+        <tfoot><tr><td colspan="5" style="text-align:right;font-weight:700;">Ingredients</td><td style="text-align:right;font-weight:700;">${fmtInr(c.goods)}</td></tr>${opts.wastage&&c.wastage>0?`<tr><td colspan="5" style="text-align:right;color:var(--muted);">+ Raw-material wastage share (${fmtInr(c.wastage/c.vol)}/L × ${c.vol} L)</td><td style="text-align:right;color:var(--muted);">${fmtInr(c.wastage)}</td></tr>`:''}${opts.transport?`<tr><td colspan="5" style="text-align:right;color:var(--muted);">+ Common transport (${fmtInr(transportRate)}/L × ${c.vol} L)</td><td style="text-align:right;color:var(--muted);">${fmtInr(c.transport)}</td></tr><tr><td colspan="5" style="text-align:right;font-weight:700;">Total</td><td style="text-align:right;font-weight:700;">${fmtInr(c.total)}</td></tr>`:''}</tfoot>
       </table></div>
     </div>`;
 
@@ -1081,12 +1098,12 @@ function renderBatchCost() {
     <div style="background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:hidden;">
       <div class="tbl-wrap"><table class="tbl" style="font-size:13.5px;">
         <thead><tr><th>Brew date</th><th>Beer · Batch</th><th>Status</th><th style="text-align:right;">Volume</th>
-          <th style="text-align:right;">Ingredients</th>${opts.transport?'<th style="text-align:right;">Transport (common)</th>':''}<th style="text-align:right;">Total</th><th style="text-align:right;">₹ / litre</th></tr></thead>
+          <th style="text-align:right;">Ingredients</th>${opts.transport?'<th style="text-align:right;">Transport (common)</th>':''}${opts.wastage?'<th style="text-align:right;">Wastage</th>':''}<th style="text-align:right;">Total</th><th style="text-align:right;">₹ / litre</th></tr></thead>
         <tbody>${(()=>{
           let lastKey = null, html = '';
           const groups = {};
           rows.forEach(r=>{ const k = bcPeriodOf(r.b.date, mode).key; (groups[k] = groups[k] || []).push(r); });
-          const cols = opts.transport?8:7;
+          const cols = 7 + (opts.transport?1:0) + (opts.wastage?1:0);
           rows.forEach(({b,c})=>{
             const per = bcPeriodOf(b.date, mode);
             if (per.key !== lastKey) {
@@ -1113,9 +1130,10 @@ function renderBatchCost() {
             <td style="text-align:right;white-space:nowrap;">${c.vol>0?c.vol+' L':'—'}<div style="font-size:10.5px;color:var(--muted);">${c.vol>0?c.volSource:''}</div></td>
             <td style="text-align:right;">${fmtInr(c.goods)}</td>
             ${opts.transport?`<td style="text-align:right;">${fmtInr(c.transport)}</td>`:''}
+            ${opts.wastage?`<td style="text-align:right;">${fmtInr(c.wastage)}</td>`:''}
             <td style="text-align:right;font-weight:600;">${fmtInr(c.total)}</td>
             <td style="text-align:right;font-weight:700;font-size:15px;white-space:nowrap;">${c.perL!=null?fmtInr(c.perL):'—'}${warn?` <span title="${tip}" style="color:#B45309;font-size:13px;">⚠</span>`:''}</td>
-          </tr>${open?`<tr><td colspan="${opts.transport?8:7}" style="padding:0;">${detail(c)}</td></tr>`:''}`;
+          </tr>${open?`<tr><td colspan="${7+(opts.transport?1:0)+(opts.wastage?1:0)}" style="padding:0;">${detail(c)}</td></tr>`:''}`;
   }
 
   return `
@@ -1126,6 +1144,7 @@ function renderBatchCost() {
           Cost of every ingredient used in a brew ÷ actual batch volume (planned volume if actual isn't entered).
           Brews since ${fmtDate(COST_FROM)} only. Each line uses the cost of the lot picked on the brew. Transport is one common ₹/litre figure applied to every batch (not worked out per brew).</div>
         ${opts.transport ? `<div style="font-size:12.5px;margin-top:8px;padding:8px 12px;background:var(--bg);border-radius:8px;">Common transport: <strong>${fmtInr(transportRate)}/L</strong> = ${fmtInr(transportTotal,0)} of delivery charges on invoices received since ${fmtDate(COST_FROM)} ÷ ${Math.round(costedLitres).toLocaleString('en-IN')} L brewed in that time.</div>` : ''}
+        ${(opts.wastage && (state.rmWastage||[]).length) ? (()=>{ const ks = selPeriod==='all' ? Object.keys(wasteBy) : [selPeriod]; const tot = ks.reduce((s,k)=>s+(wasteBy[k]||0),0); const lit = ks.reduce((s,k)=>s+(litresBy[k]||0),0); const orphan = ks.filter(k=>(wasteBy[k]||0)>0 && !(litresBy[k]>0)).reduce((s,k)=>s+wasteBy[k],0); return `<div style="font-size:12.5px;margin-top:8px;padding:8px 12px;background:var(--bg);border-radius:8px;">Raw-material wastage: <strong>${fmtInr(tot,0)}</strong>${lit>0?` spread over ${Math.round(lit).toLocaleString('en-IN')} L brewed in the same ${mode==='fy'?'year':'month'} = <strong>${fmtInr((tot-orphan)/lit)}/L</strong>`:''}${orphan>0?` · <span style="color:#B45309;">${fmtInr(orphan,0)} falls in a ${mode==='fy'?'year':'month'} with no costed brews and isn't allocated</span>`:''}. Logged on the Raw Materials → Wastage tab.</div>`; })() : ''}
       </div>
       <div style="display:flex;gap:16px;align-items:center;font-size:13px;flex-wrap:wrap;">
         <div style="display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;">
@@ -1137,6 +1156,7 @@ function renderBatchCost() {
         </select>
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" ${opts.gst?'checked':''} onchange="setBcOpt('gst',this.checked)"> Include GST</label>
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" ${opts.transport?'checked':''} onchange="setBcOpt('transport',this.checked)"> Include transport</label>
+        <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" ${opts.wastage?'checked':''} onchange="setBcOpt('wastage',this.checked)"> Include raw-material wastage</label>
       </div>
     </div>
     ${beerCards?`<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;align-items:stretch;">${overallCard}${beerCards}</div>`:''}
