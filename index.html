@@ -798,10 +798,14 @@ state.rawMaterials.forEach(r => {
 // ── Retail Inventory ─────────────────────────────────────────────────────────
 // Packaging and other stock for the packaged-retail launch (cans first). Stored under the brew_state key 'retail':
 //   items: [{ id, name, category, unit, reorderAt, active, notes }]
-//   moves: [{ id, itemId, kind:'in'|'use'|'waste'|'adj', date, qty, unitCost, supplier, ref, notes, by, at }]
+//   moves: [{ id, itemId, kind:'in'|'use'|'waste'|'adj', date, qty, unitCost, supplier, ref, notes, by, at,
+//             receipts also: taxable, gstRate, gstAmt, delivery, dGstRate, dGstAmt, itc, total, landedUnit }]
+// A receipt records GST and delivery. Stock is valued at the landed cost per unit: price + delivery, without GST
+// when the GST is claimed as input credit (itc), otherwise with it.
 // Stock on hand is never typed in directly: it is always the sum of the movements
 // (received +, used −, damaged / wasted −, stock correction ±), so every change is traceable.
 const RT_CATS = ['Cans', 'Can ends / lids', 'Cartons / trays', 'Labels / sleeves', 'Shrink film / wrap', 'Other'];
+const RT_GST = [0, 5, 12, 18, 28];
 const RT_UNITS = ['cans', 'pcs', 'cartons', 'rolls', 'sheets', 'kg', 'boxes'];
 const RT_KINDS = { in: ['Received', 'badge-green'], use: ['Used', 'badge-blue'], waste: ['Damaged / wasted', 'badge-red'], adj: ['Stock correction', 'badge-gray'] };
 const rtEsc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -821,9 +825,11 @@ const rtSigned = m => (m.kind === 'in' || m.kind === 'adj') ? m.qty : -m.qty;   
 function rtStock(itemId, exceptMoveId) {
   return Math.round(rtData().moves.filter(m => m.itemId === itemId && m.id !== exceptMoveId).reduce((s, m) => s + rtSigned(m), 0) * 1000) / 1000;
 }
-function rtAvgCost(itemId) {      // weighted average of what was paid across all receipts that had a cost
+const rtR2 = n => Math.round(n * 100) / 100;
+const rtCostOf = m => (m.landedUnit > 0 ? m.landedUnit : m.unitCost) || 0;
+function rtAvgCost(itemId) {      // weighted average landed cost across all receipts that had a cost
   let q = 0, v = 0;
-  rtData().moves.forEach(m => { if (m.itemId === itemId && m.kind === 'in' && m.unitCost > 0) { q += m.qty; v += m.qty * m.unitCost; } });
+  rtData().moves.forEach(m => { const c = rtCostOf(m); if (m.itemId === itemId && m.kind === 'in' && c > 0) { q += m.qty; v += m.qty * c; } });
   return q ? v / q : 0;
 }
 function rtStatus(it, stock) {
@@ -876,31 +882,43 @@ function rtStockHtml() {
     </div>
     ${items.length === 0 ? `<div class="card" style="color:var(--muted);font-size:14px;">No retail stock recorded yet. Click <strong>+ Receive stock</strong> to record the cans you bought. You can create the item (for example "440 ml cans") right there.</div>` : `
     <div class="card" style="padding:0;"><div class="tbl-wrap"><table class="tbl">
-      <thead><tr><th>Item</th><th>On hand</th><th>Reorder at</th><th>Avg cost / unit</th><th>Stock value</th><th>Status</th><th></th></tr></thead>
+      <thead><tr><th>Item</th><th>On hand</th><th>Reorder at</th><th>Avg cost / unit (landed)</th><th>Stock value</th><th>Status</th><th></th></tr></thead>
       <tbody>${rows}</tbody>
-      <tfoot><tr style="background:var(--bg);font-weight:700"><td colspan="4">Total stock value (at average purchase cost)</td><td>${rtInr(total)}</td><td colspan="2"></td></tr></tfoot>
+      <tfoot><tr style="background:var(--bg);font-weight:700"><td colspan="4">Total stock value (at average landed cost)</td><td>${rtInr(total)}</td><td colspan="2"></td></tr></tfoot>
     </table></div></div>
-    <div style="font-size:12px;color:var(--muted);">Stock on hand is the total of all movements. To fix a miscount use − Use / adjust and choose Stock correction.</div>`}`;
+    <div style="font-size:12px;color:var(--muted);">Stock is valued at the average landed cost: price plus delivery, without GST when it is claimed as input credit. On hand is the total of all movements. To fix a miscount use − Use / adjust and choose Stock correction.</div>`}`;
 }
 
 function rtMovesHtml() {
   const D = rtData(), fi = window._rtItem || '', fk = window._rtKind || '';
   let mv = D.moves.filter(m => (!fi || m.itemId === fi) && (!fk || m.kind === fk));
   mv = mv.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.at || '').localeCompare(a.at || ''));
+  const T = { taxable: 0, gst: 0, del: 0, total: 0, n: 0 };
   const rows = mv.map(m => {
     const it = rtItem(m.itemId), unit = it ? it.unit : '', [kl, kc] = RT_KINDS[m.kind] || [m.kind, 'badge-gray'];
     const sq = rtSigned(m), qtxt = (sq > 0 ? '+' : sq < 0 ? '−' : '') + rtQty(Math.abs(sq));
-    const val = m.unitCost > 0 ? rtInr(Math.abs(sq) * m.unitCost) : '—';
     const extra = [m.supplier, m.ref].filter(Boolean).map(rtEsc).join(' · ');
+    let cost = '—', gst = '—', del = '—', tot = '—';
+    if (m.kind === 'in') {
+      const taxable = m.taxable != null ? m.taxable : rtR2(m.qty * (m.unitCost || 0)), g = m.gstAmt || 0, d = (m.delivery || 0), dg = m.dGstAmt || 0;
+      const total = m.total != null ? m.total : taxable + g + d + dg;
+      if (m.unitCost > 0) cost = '₹' + (Math.round(m.unitCost * 100) / 100).toLocaleString('en-IN');
+      if (m.gstRate != null) gst = rtInr(g + dg) + `<div style="font-size:11px;color:var(--muted)">${m.gstRate}%${d ? ' + ' + (m.dGstRate || 0) + '% on delivery' : ''}</div>`;
+      if (d) del = rtInr(d);
+      if (taxable || total) tot = rtInr(total) + (m.itc === false ? '' : '');
+      T.taxable += taxable; T.gst += g + dg; T.del += d; T.total += total; T.n++;
+    } else if (m.unitCost > 0) {
+      cost = '₹' + (Math.round(m.unitCost * 100) / 100).toLocaleString('en-IN');
+      tot = '<span style="color:var(--muted)">' + rtInr(Math.abs(sq) * m.unitCost) + '</span>';
+    }
     return `<tr>
       <td style="white-space:nowrap">${fmtDate(m.date)}</td>
       <td><strong>${rtEsc(it ? it.name : '(removed item)')}</strong></td>
       <td><span class="badge ${kc}">${kl}</span></td>
       <td style="font-weight:700;color:${sq > 0 ? 'var(--green)' : 'var(--red)'};white-space:nowrap">${qtxt} <span style="font-weight:400;color:var(--muted);font-size:12px">${rtEsc(unit)}</span></td>
-      <td>${m.unitCost > 0 ? '₹' + (Math.round(m.unitCost * 100) / 100).toLocaleString('en-IN') : '—'}</td>
-      <td>${val}</td>
+      <td>${cost}</td><td>${gst}</td><td>${del}</td><td style="font-weight:600">${tot}</td>
       <td>${extra || '—'}</td>
-      <td style="color:var(--muted);max-width:240px">${rtEsc(m.notes || '')}</td>
+      <td style="color:var(--muted);max-width:220px">${rtEsc(m.notes || '')}</td>
       <td style="color:var(--muted);font-size:12px">${rtEsc((m.by || '').split('@')[0])}</td>
       <td style="white-space:nowrap"><button class="btn btn-ghost btn-sm" onclick="rtEditMove('${m.id}')" title="Edit">✎</button> <button class="btn btn-ghost btn-sm" onclick="rtDeleteMove('${m.id}')" title="Delete">🗑</button></td></tr>`;
   }).join('');
@@ -911,8 +929,11 @@ function rtMovesHtml() {
     </div>
     ${mv.length === 0 ? `<div class="card" style="color:var(--muted);font-size:14px;">No movements yet.</div>` : `
     <div class="card" style="padding:0;"><div class="tbl-wrap"><table class="tbl" style="font-size:13px;">
-      <thead><tr><th>Date</th><th>Item</th><th>Type</th><th>Qty</th><th>Unit cost</th><th>Value</th><th>Supplier / Ref</th><th>Notes</th><th>By</th><th></th></tr></thead>
-      <tbody>${rows}</tbody></table></div></div>`}`;
+      <thead><tr><th>Date</th><th>Item</th><th>Type</th><th>Qty</th><th>Unit cost (ex-GST)</th><th>GST</th><th>Delivery</th><th>Invoice total</th><th>Supplier / Ref</th><th>Notes</th><th>By</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+      ${T.n ? `<tfoot><tr style="background:var(--bg);font-weight:700"><td colspan="4">${T.n} receipt${T.n === 1 ? '' : 's'} shown</td><td>Taxable ${rtInr(T.taxable)}</td><td>${rtInr(T.gst)}</td><td>${rtInr(T.del)}</td><td>${rtInr(T.total)}</td><td colspan="4"></td></tr></tfoot>` : ''}
+    </table></div></div>
+    <div style="font-size:12px;color:var(--muted);">On receipts, unit cost is the price before GST, GST includes the GST on delivery, and the invoice total is taxable value + GST + delivery. For other movements the grey figure is the value at average cost.</div>`}`;
 }
 
 // ── dialogs ───────────────────────────────────────────────────────────────
@@ -935,7 +956,8 @@ const rtItemOpts = (sel, withNew) => (withNew ? `<option value="__new__" ${sel =
 function rtOpenReceive(itemId, moveId) {
   const m = moveId ? rtData().moves.find(x => x.id === moveId) : null;
   const sel = m ? m.itemId : (itemId || (rtData().items.length ? '' : '__new__'));
-  const it = rtItem(sel);
+  const gstSel = (cur) => RT_GST.map(g => `<option value="${g}" ${g === cur ? 'selected' : ''}>${g}%</option>`).join('');
+  const taxable = m ? (m.taxable != null ? m.taxable : rtR2(m.qty * (m.unitCost || 0))) : '';
   rtOpenModal(`
     <div class="modal-title">${m ? 'Edit receipt' : 'Receive stock'}</div>
     <input type="hidden" id="rt-move-id" value="${m ? m.id : ''}">
@@ -954,23 +976,52 @@ function rtOpenReceive(itemId, moveId) {
       <div class="form-group"><label class="lbl">Quantity</label><input class="inp" id="rt-qty" type="number" min="0" step="any" placeholder="0" value="${m ? m.qty : ''}" oninput="rtCostSync('q')"></div>
     </div>
     <div class="form-row form-row-2">
-      <div class="form-group"><label class="lbl">Cost per unit (₹)</label><input class="inp" id="rt-ucost" type="number" min="0" step="any" placeholder="0.00" value="${m && m.unitCost ? m.unitCost : ''}" oninput="rtCostSync('u')"></div>
-      <div class="form-group"><label class="lbl">Total cost (₹)</label><input class="inp" id="rt-tcost" type="number" min="0" step="any" placeholder="0" value="${m && m.unitCost ? Math.round(m.qty * m.unitCost * 100) / 100 : ''}" oninput="rtCostSync('t')"></div>
+      <div class="form-group"><label class="lbl">Price per unit, before GST (₹)</label><input class="inp" id="rt-ucost" type="number" min="0" step="any" placeholder="0.00" value="${m && m.unitCost ? m.unitCost : ''}" oninput="rtCostSync('u')"></div>
+      <div class="form-group"><label class="lbl">Taxable value, before GST (₹)</label><input class="inp" id="rt-tcost" type="number" min="0" step="any" placeholder="0" value="${taxable}" oninput="rtCostSync('t')"></div>
     </div>
-    <div style="font-size:12px;color:var(--muted);margin:-6px 0 14px;">Enter either the unit cost or the total from the invoice. Leave GST out if you claim input credit on it.</div>
+    <div class="form-row form-row-2">
+      <div class="form-group"><label class="lbl">GST rate</label><select class="inp" id="rt-gst" onchange="rtCalc()">${gstSel(m && m.gstRate != null ? m.gstRate : 18)}</select></div>
+      <div class="form-group"><label class="lbl">GST amount (₹)</label><div class="inp" id="rt-gstamt" style="background:var(--bg);">—</div></div>
+    </div>
+    <div class="form-row form-row-2">
+      <div class="form-group"><label class="lbl">Delivery / freight charge (₹)</label><input class="inp" id="rt-del" type="number" min="0" step="any" placeholder="0 if none" value="${m && m.delivery ? m.delivery : ''}" oninput="rtCalc()"></div>
+      <div class="form-group"><label class="lbl">GST on delivery</label><select class="inp" id="rt-dgst" onchange="rtCalc()">${gstSel(m && m.dGstRate != null ? m.dGstRate : 18)}</select></div>
+    </div>
+    <label style="display:flex;gap:8px;align-items:center;font-size:13px;cursor:pointer;margin-bottom:12px;"><input type="checkbox" id="rt-itc" ${!m || m.itc !== false ? 'checked' : ''} onchange="rtCalc()"> GST is claimed as input credit (so it is not part of the stock cost)</label>
+    <div id="rt-sum" style="background:var(--bg);border-radius:8px;padding:12px 14px;font-size:14px;margin-bottom:14px;line-height:1.7;"></div>
     <div class="form-row form-row-2">
       <div class="form-group"><label class="lbl">Supplier</label><input class="inp" id="rt-supplier" value="${m ? rtEsc(m.supplier || '') : ''}" placeholder="Supplier name"></div>
       <div class="form-group"><label class="lbl">Invoice / PO no.</label><input class="inp" id="rt-ref" value="${m ? rtEsc(m.ref || '') : ''}"></div>
     </div>
     <div class="form-group"><label class="lbl">Notes (optional)</label><input class="inp" id="rt-notes" value="${m ? rtEsc(m.notes || '') : ''}" placeholder="e.g. first pallet, printed / plain, delivery condition"></div>
-    <div class="modal-actions"><button class="btn btn-ghost" onclick="rtClose()">Cancel</button><button class="btn btn-primary" onclick="rtSaveReceive()">${m ? 'Save' : 'Add to stock'}</button></div>`, 540);
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="rtClose()">Cancel</button><button class="btn btn-primary" onclick="rtSaveReceive()">${m ? 'Save' : 'Add to stock'}</button></div>`, 560);
+  rtCalc();
 }
 function rtItemChanged() { document.getElementById('rt-new').style.display = rtV('rt-item') === '__new__' ? 'block' : 'none'; }
+// the receipt's money breakdown, from whatever is typed in the form
+function rtFigures() {
+  const q = +rtV('rt-qty') || 0;
+  let taxable = +rtV('rt-tcost') || 0;
+  if (!taxable && +rtV('rt-ucost') && q) taxable = q * +rtV('rt-ucost');
+  const gstRate = +rtV('rt-gst'), dRate = +rtV('rt-dgst'), delivery = +rtV('rt-del') || 0, itc = document.getElementById('rt-itc').checked;
+  const gstAmt = rtR2(taxable * gstRate / 100), dGstAmt = rtR2(delivery * dRate / 100);
+  const total = rtR2(taxable + gstAmt + delivery + dGstAmt);
+  const landed = rtR2(taxable + delivery + (itc ? 0 : gstAmt + dGstAmt));
+  return { q, taxable: rtR2(taxable), gstRate, dRate, delivery, itc, gstAmt, dGstAmt, total, landed, landedUnit: q ? landed / q : 0 };
+}
+function rtCalc() {
+  const f = rtFigures();
+  document.getElementById('rt-gstamt').textContent = f.taxable ? '₹' + f.gstAmt.toLocaleString('en-IN') : '—';
+  document.getElementById('rt-sum').innerHTML = f.taxable
+    ? `Invoice total (with GST${f.delivery ? ' and delivery' : ''}): <strong>₹${f.total.toLocaleString('en-IN')}</strong><br><span style="color:var(--muted)">Stock cost${f.itc ? ' (without GST)' : ' (with GST)'}: ₹${f.landed.toLocaleString('en-IN')}${f.q ? ' · ₹' + (Math.round(f.landedUnit * 100) / 100).toLocaleString('en-IN') + ' per unit' : ''}</span>`
+    : '<span style="color:var(--muted)">Enter the quantity and price to see the invoice total.</span>';
+}
 function rtCostSync(from) {
   const q = +rtV('rt-qty'), u = rtV('rt-ucost'), t = rtV('rt-tcost');
-  if (from === 'u' && q && u !== '') document.getElementById('rt-tcost').value = Math.round(q * u * 100) / 100;
+  if (from === 'u' && q && u !== '') document.getElementById('rt-tcost').value = rtR2(q * u);
   else if (from === 't' && q && t !== '') document.getElementById('rt-ucost').value = Math.round(t / q * 10000) / 10000;
-  else if (from === 'q' && q && u !== '') document.getElementById('rt-tcost').value = Math.round(q * u * 100) / 100;
+  else if (from === 'q' && q && u !== '') document.getElementById('rt-tcost').value = rtR2(q * u);
+  rtCalc();
 }
 function rtSaveReceive() {
   const D = rtData(), mid = rtV('rt-move-id'), qty = +rtV('rt-qty');
@@ -978,8 +1029,7 @@ function rtSaveReceive() {
   if (!rtV('rt-date')) { toast('Enter the date', false); return; }
   let itemId = mid ? D.moves.find(x => x.id === mid).itemId : rtV('rt-item');
   if (!itemId) { toast('Choose the item, or create a new one', false); return; }
-  let unitCost = +rtV('rt-ucost') || 0;
-  if (!unitCost && +rtV('rt-tcost')) unitCost = +rtV('rt-tcost') / qty;
+  const f = rtFigures();
   let created = null;
   if (itemId === '__new__') {
     const name = rtV('rt-name').trim();
@@ -988,7 +1038,11 @@ function rtSaveReceive() {
     created = { id: rtId('ri'), name, category: rtV('rt-cat'), unit: rtV('rt-unit'), reorderAt: +rtV('rt-reorder') || 0, active: true, notes: '' };
     D.items.push(created); itemId = created.id;
   }
-  const rec = { itemId, kind: 'in', date: rtV('rt-date'), qty, unitCost: Math.round(unitCost * 10000) / 10000, supplier: rtV('rt-supplier').trim(), ref: rtV('rt-ref').trim(), notes: rtV('rt-notes').trim() };
+  const rec = { itemId, kind: 'in', date: rtV('rt-date'), qty,
+    unitCost: Math.round((qty ? f.taxable / qty : 0) * 10000) / 10000, taxable: f.taxable,
+    gstRate: f.gstRate, gstAmt: f.gstAmt, delivery: f.delivery, dGstRate: f.dRate, dGstAmt: f.dGstAmt, itc: f.itc,
+    total: f.total, landedUnit: Math.round(f.landedUnit * 10000) / 10000,
+    supplier: rtV('rt-supplier').trim(), ref: rtV('rt-ref').trim(), notes: rtV('rt-notes').trim() };
   if (mid) {
     const old = D.moves.find(x => x.id === mid);
     if (rtStock(itemId, mid) + qty < -1e-9) { toast('That would make stock negative, because some of it has already been used', false); return; }
