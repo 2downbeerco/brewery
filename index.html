@@ -396,7 +396,7 @@ async function checkMinVersion() {
 
 
 const SYNC_KEYS = ['tanks','rawMaterials','beerInventory','schedule','brewLogs',
-                   'purchaseOrders','stockTakes','beers','gravityLogs','breweryBeers','rmWastage'];
+                   'purchaseOrders','stockTakes','beers','gravityLogs','breweryBeers','rmWastage','retail'];
 
 let _autoSyncInterval = null;
 
@@ -773,6 +773,7 @@ let state = {
   gravityLogs: loadLS('brew_gravity') || {},
   stockTakes: loadLS('brew_stocktakes') || [],
   rmWastage: loadLS('brew_rmWastage') || [],
+  retail: loadLS('brew_retail') || { items: [], moves: [] },
   nextTankId: 8, nextRMId: 1, nextSchedId: 5, nextBrewId: 1, nextPOId: 1, nextSTId: 1,
 };
 // make sure nextBrewId is beyond existing logs
@@ -794,6 +795,290 @@ state.rawMaterials.forEach(r => {
   if (r.lastCost == null) r.lastCost = 0;
 });
 
+// ── Retail Inventory ─────────────────────────────────────────────────────────
+// Packaging and other stock for the packaged-retail launch (cans first). Stored under the brew_state key 'retail':
+//   items: [{ id, name, category, unit, reorderAt, active, notes }]
+//   moves: [{ id, itemId, kind:'in'|'use'|'waste'|'adj', date, qty, unitCost, supplier, ref, notes, by, at }]
+// Stock on hand is never typed in directly: it is always the sum of the movements
+// (received +, used −, damaged / wasted −, stock correction ±), so every change is traceable.
+const RT_CATS = ['Cans', 'Can ends / lids', 'Cartons / trays', 'Labels / sleeves', 'Shrink film / wrap', 'Other'];
+const RT_UNITS = ['cans', 'pcs', 'cartons', 'rolls', 'sheets', 'kg', 'boxes'];
+const RT_KINDS = { in: ['Received', 'badge-green'], use: ['Used', 'badge-blue'], waste: ['Damaged / wasted', 'badge-red'], adj: ['Stock correction', 'badge-gray'] };
+const rtEsc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const rtInr = n => '₹' + Math.round(n).toLocaleString('en-IN');
+const rtQty = n => (Math.round(n * 1000) / 1000).toLocaleString('en-IN');
+const rtId = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+function rtToday() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function rtUser() { try { return (JSON.parse(localStorage.getItem('2down_session')) || {}).email || ''; } catch (_) { return ''; } }
+function rtData() {
+  if (!state.retail || typeof state.retail !== 'object') state.retail = {};
+  if (!Array.isArray(state.retail.items)) state.retail.items = [];
+  if (!Array.isArray(state.retail.moves)) state.retail.moves = [];
+  return state.retail;
+}
+const rtItem = id => rtData().items.find(i => i.id === id);
+const rtSigned = m => (m.kind === 'in' || m.kind === 'adj') ? m.qty : -m.qty;    // a stock correction stores its signed change
+function rtStock(itemId, exceptMoveId) {
+  return Math.round(rtData().moves.filter(m => m.itemId === itemId && m.id !== exceptMoveId).reduce((s, m) => s + rtSigned(m), 0) * 1000) / 1000;
+}
+function rtAvgCost(itemId) {      // weighted average of what was paid across all receipts that had a cost
+  let q = 0, v = 0;
+  rtData().moves.forEach(m => { if (m.itemId === itemId && m.kind === 'in' && m.unitCost > 0) { q += m.qty; v += m.qty * m.unitCost; } });
+  return q ? v / q : 0;
+}
+function rtStatus(it, stock) {
+  if (stock <= 0) return ['Out of stock', 'badge-red'];
+  if (it.reorderAt > 0 && stock <= it.reorderAt) return ['Low', 'badge-orange'];
+  return ['In stock', 'badge-green'];
+}
+function rtSave() { saveState(['retail']); renderContent(); }
+
+function renderRetail() {
+  const sub = window._rtSub || 'stock';
+  const tabBtn = (id, label) => `<button class="btn btn-sm ${sub === id ? 'btn-primary' : 'btn-ghost'}" onclick="window._rtSub='${id}';renderContent()">${label}</button>`;
+  return `
+    <div style="display:flex;gap:8px;margin-bottom:20px;align-items:center;flex-wrap:wrap;">
+      ${tabBtn('stock', '📦 Stock')}${tabBtn('moves', '🧾 Movements')}
+      <div style="margin-left:auto;display:flex;gap:8px;">
+        <button class="btn btn-sm btn-ghost" onclick="rtOpenUse('')">− Use / adjust</button>
+        <button class="btn btn-sm btn-primary" onclick="rtOpenReceive('')">+ Receive stock</button>
+      </div>
+    </div>
+    ${sub === 'stock' ? rtStockHtml() : rtMovesHtml()}`;
+}
+
+function rtStockHtml() {
+  const D = rtData(), cat = window._rtCat || 'all', showOff = !!window._rtInactive;
+  const cats = [...new Set(D.items.map(i => i.category))];
+  let items = D.items.filter(i => (showOff || i.active !== false) && (cat === 'all' || i.category === cat));
+  items = items.sort((a, b) => RT_CATS.indexOf(a.category) - RT_CATS.indexOf(b.category) || a.name.localeCompare(b.name));
+  let total = 0;
+  const rows = items.map(it => {
+    const st = rtStock(it.id), avg = rtAvgCost(it.id), val = st * avg; total += val;
+    const [lbl, cls] = rtStatus(it, st);
+    return `<tr${it.active === false ? ' style="opacity:.55"' : ''}>
+      <td><strong>${rtEsc(it.name)}</strong>${it.active === false ? ' <span style="color:var(--muted);font-size:12px">(inactive)</span>' : ''}<div style="font-size:12px;color:var(--muted)">${rtEsc(it.category)}${it.notes ? ' · ' + rtEsc(it.notes) : ''}</div></td>
+      <td style="font-weight:700;font-size:15px">${rtQty(st)} <span style="font-weight:400;color:var(--muted);font-size:12px">${rtEsc(it.unit)}</span></td>
+      <td style="color:var(--muted)">${it.reorderAt > 0 ? rtQty(it.reorderAt) : '—'}</td>
+      <td>${avg ? '₹' + (Math.round(avg * 100) / 100).toLocaleString('en-IN') : '—'}</td>
+      <td>${avg ? rtInr(val) : '—'}</td>
+      <td><span class="badge ${cls}">${lbl}</span></td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-ghost btn-sm" onclick="rtOpenReceive('${it.id}')">+ Receive</button>
+        <button class="btn btn-ghost btn-sm" onclick="rtOpenUse('${it.id}')">− Use</button>
+        <button class="btn btn-ghost btn-sm" onclick="rtOpenItem('${it.id}')" title="Edit item">✎</button>
+      </td></tr>`;
+  }).join('');
+  return `
+    <div style="display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap;">
+      ${cats.length > 1 ? `<select class="inp" style="width:auto;" onchange="window._rtCat=this.value;renderContent()"><option value="all">All categories</option>${cats.map(c => `<option ${c === cat ? 'selected' : ''}>${rtEsc(c)}</option>`).join('')}</select>` : ''}
+      <label style="font-size:13px;color:var(--muted);display:flex;gap:6px;align-items:center;cursor:pointer;margin-left:auto;"><input type="checkbox" ${showOff ? 'checked' : ''} onchange="window._rtInactive=this.checked;renderContent()"> Show inactive</label>
+    </div>
+    ${items.length === 0 ? `<div class="card" style="color:var(--muted);font-size:14px;">No retail stock recorded yet. Click <strong>+ Receive stock</strong> to record the cans you bought. You can create the item (for example "440 ml cans") right there.</div>` : `
+    <div class="card" style="padding:0;"><div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>Item</th><th>On hand</th><th>Reorder at</th><th>Avg cost / unit</th><th>Stock value</th><th>Status</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot><tr style="background:var(--bg);font-weight:700"><td colspan="4">Total stock value (at average purchase cost)</td><td>${rtInr(total)}</td><td colspan="2"></td></tr></tfoot>
+    </table></div></div>
+    <div style="font-size:12px;color:var(--muted);">Stock on hand is the total of all movements. To fix a miscount use − Use / adjust and choose Stock correction.</div>`}`;
+}
+
+function rtMovesHtml() {
+  const D = rtData(), fi = window._rtItem || '', fk = window._rtKind || '';
+  let mv = D.moves.filter(m => (!fi || m.itemId === fi) && (!fk || m.kind === fk));
+  mv = mv.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.at || '').localeCompare(a.at || ''));
+  const rows = mv.map(m => {
+    const it = rtItem(m.itemId), unit = it ? it.unit : '', [kl, kc] = RT_KINDS[m.kind] || [m.kind, 'badge-gray'];
+    const sq = rtSigned(m), qtxt = (sq > 0 ? '+' : sq < 0 ? '−' : '') + rtQty(Math.abs(sq));
+    const val = m.unitCost > 0 ? rtInr(Math.abs(sq) * m.unitCost) : '—';
+    const extra = [m.supplier, m.ref].filter(Boolean).map(rtEsc).join(' · ');
+    return `<tr>
+      <td style="white-space:nowrap">${fmtDate(m.date)}</td>
+      <td><strong>${rtEsc(it ? it.name : '(removed item)')}</strong></td>
+      <td><span class="badge ${kc}">${kl}</span></td>
+      <td style="font-weight:700;color:${sq > 0 ? 'var(--green)' : 'var(--red)'};white-space:nowrap">${qtxt} <span style="font-weight:400;color:var(--muted);font-size:12px">${rtEsc(unit)}</span></td>
+      <td>${m.unitCost > 0 ? '₹' + (Math.round(m.unitCost * 100) / 100).toLocaleString('en-IN') : '—'}</td>
+      <td>${val}</td>
+      <td>${extra || '—'}</td>
+      <td style="color:var(--muted);max-width:240px">${rtEsc(m.notes || '')}</td>
+      <td style="color:var(--muted);font-size:12px">${rtEsc((m.by || '').split('@')[0])}</td>
+      <td style="white-space:nowrap"><button class="btn btn-ghost btn-sm" onclick="rtEditMove('${m.id}')" title="Edit">✎</button> <button class="btn btn-ghost btn-sm" onclick="rtDeleteMove('${m.id}')" title="Delete">🗑</button></td></tr>`;
+  }).join('');
+  return `
+    <div style="display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap;">
+      <select class="inp" style="width:auto;max-width:260px;" onchange="window._rtItem=this.value;renderContent()"><option value="">All items</option>${D.items.map(i => `<option value="${i.id}" ${i.id === fi ? 'selected' : ''}>${rtEsc(i.name)}</option>`).join('')}</select>
+      <select class="inp" style="width:auto;" onchange="window._rtKind=this.value;renderContent()"><option value="">All movements</option>${Object.keys(RT_KINDS).map(k => `<option value="${k}" ${k === fk ? 'selected' : ''}>${RT_KINDS[k][0]}</option>`).join('')}</select>
+    </div>
+    ${mv.length === 0 ? `<div class="card" style="color:var(--muted);font-size:14px;">No movements yet.</div>` : `
+    <div class="card" style="padding:0;"><div class="tbl-wrap"><table class="tbl" style="font-size:13px;">
+      <thead><tr><th>Date</th><th>Item</th><th>Type</th><th>Qty</th><th>Unit cost</th><th>Value</th><th>Supplier / Ref</th><th>Notes</th><th>By</th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table></div></div>`}`;
+}
+
+// ── dialogs ───────────────────────────────────────────────────────────────
+function rtOpenModal(html, width) {
+  rtClose();
+  const el = document.createElement('div');
+  el.id = 'rt-modal'; el.className = 'modal-overlay'; el.style.display = 'flex';      // display set so background syncs don't re-render under it
+  el.setAttribute('onclick', 'if(event.target===this)rtClose()');
+  el.innerHTML = `<div class="modal-box" style="max-width:${width || 520}px">${html}</div>`;
+  document.body.appendChild(el);
+}
+function rtClose() { const e = document.getElementById('rt-modal'); if (e) e.remove(); }
+const rtV = id => document.getElementById(id).value;
+const rtCatOpts = sel => RT_CATS.map(c => `<option ${c === sel ? 'selected' : ''}>${c}</option>`).join('');
+const rtUnitOpts = sel => RT_UNITS.map(u => `<option ${u === sel ? 'selected' : ''}>${u}</option>`).join('');
+const rtItemOpts = (sel, withNew) => (withNew ? `<option value="__new__" ${sel === '__new__' ? 'selected' : ''}>+ New item…</option>` : '<option value="">Select item…</option>') +
+  rtData().items.filter(i => i.active !== false || i.id === sel).sort((a, b) => a.name.localeCompare(b.name)).map(i => `<option value="${i.id}" ${i.id === sel ? 'selected' : ''}>${rtEsc(i.name)}</option>`).join('');
+
+// Receive stock: also the place to create a new item, e.g. the first purchase of cans
+function rtOpenReceive(itemId, moveId) {
+  const m = moveId ? rtData().moves.find(x => x.id === moveId) : null;
+  const sel = m ? m.itemId : (itemId || (rtData().items.length ? '' : '__new__'));
+  const it = rtItem(sel);
+  rtOpenModal(`
+    <div class="modal-title">${m ? 'Edit receipt' : 'Receive stock'}</div>
+    <input type="hidden" id="rt-move-id" value="${m ? m.id : ''}">
+    <div class="form-group"><label class="lbl">Item</label>
+      <select class="inp" id="rt-item" onchange="rtItemChanged()" ${m ? 'disabled' : ''}>${m ? rtItemOpts(sel, false) : rtItemOpts(sel, true)}</select></div>
+    <div id="rt-new" style="display:${sel === '__new__' ? 'block' : 'none'};background:var(--bg);border-radius:8px;padding:12px;margin-bottom:14px;">
+      <div class="form-group"><label class="lbl">New item name</label><input class="inp" id="rt-name" placeholder='e.g. 440 ml cans (plain)'></div>
+      <div class="form-row form-row-2">
+        <div class="form-group"><label class="lbl">Category</label><select class="inp" id="rt-cat">${rtCatOpts('Cans')}</select></div>
+        <div class="form-group"><label class="lbl">Counted in</label><select class="inp" id="rt-unit">${rtUnitOpts('cans')}</select></div>
+      </div>
+      <div class="form-group" style="margin-bottom:0"><label class="lbl">Reorder when stock falls to (optional)</label><input class="inp" id="rt-reorder" type="number" min="0" placeholder="e.g. 2000"></div>
+    </div>
+    <div class="form-row form-row-2">
+      <div class="form-group"><label class="lbl">Date received</label><input class="inp" id="rt-date" type="date" value="${m ? rtEsc(m.date) : rtToday()}"></div>
+      <div class="form-group"><label class="lbl">Quantity</label><input class="inp" id="rt-qty" type="number" min="0" step="any" placeholder="0" value="${m ? m.qty : ''}" oninput="rtCostSync('q')"></div>
+    </div>
+    <div class="form-row form-row-2">
+      <div class="form-group"><label class="lbl">Cost per unit (₹)</label><input class="inp" id="rt-ucost" type="number" min="0" step="any" placeholder="0.00" value="${m && m.unitCost ? m.unitCost : ''}" oninput="rtCostSync('u')"></div>
+      <div class="form-group"><label class="lbl">Total cost (₹)</label><input class="inp" id="rt-tcost" type="number" min="0" step="any" placeholder="0" value="${m && m.unitCost ? Math.round(m.qty * m.unitCost * 100) / 100 : ''}" oninput="rtCostSync('t')"></div>
+    </div>
+    <div style="font-size:12px;color:var(--muted);margin:-6px 0 14px;">Enter either the unit cost or the total from the invoice. Leave GST out if you claim input credit on it.</div>
+    <div class="form-row form-row-2">
+      <div class="form-group"><label class="lbl">Supplier</label><input class="inp" id="rt-supplier" value="${m ? rtEsc(m.supplier || '') : ''}" placeholder="Supplier name"></div>
+      <div class="form-group"><label class="lbl">Invoice / PO no.</label><input class="inp" id="rt-ref" value="${m ? rtEsc(m.ref || '') : ''}"></div>
+    </div>
+    <div class="form-group"><label class="lbl">Notes (optional)</label><input class="inp" id="rt-notes" value="${m ? rtEsc(m.notes || '') : ''}" placeholder="e.g. first pallet, printed / plain, delivery condition"></div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="rtClose()">Cancel</button><button class="btn btn-primary" onclick="rtSaveReceive()">${m ? 'Save' : 'Add to stock'}</button></div>`, 540);
+}
+function rtItemChanged() { document.getElementById('rt-new').style.display = rtV('rt-item') === '__new__' ? 'block' : 'none'; }
+function rtCostSync(from) {
+  const q = +rtV('rt-qty'), u = rtV('rt-ucost'), t = rtV('rt-tcost');
+  if (from === 'u' && q && u !== '') document.getElementById('rt-tcost').value = Math.round(q * u * 100) / 100;
+  else if (from === 't' && q && t !== '') document.getElementById('rt-ucost').value = Math.round(t / q * 10000) / 10000;
+  else if (from === 'q' && q && u !== '') document.getElementById('rt-tcost').value = Math.round(q * u * 100) / 100;
+}
+function rtSaveReceive() {
+  const D = rtData(), mid = rtV('rt-move-id'), qty = +rtV('rt-qty');
+  if (!(qty > 0)) { toast('Enter the quantity received', false); return; }
+  if (!rtV('rt-date')) { toast('Enter the date', false); return; }
+  let itemId = mid ? D.moves.find(x => x.id === mid).itemId : rtV('rt-item');
+  if (!itemId) { toast('Choose the item, or create a new one', false); return; }
+  let unitCost = +rtV('rt-ucost') || 0;
+  if (!unitCost && +rtV('rt-tcost')) unitCost = +rtV('rt-tcost') / qty;
+  let created = null;
+  if (itemId === '__new__') {
+    const name = rtV('rt-name').trim();
+    if (!name) { toast('Give the new item a name', false); return; }
+    if (D.items.some(i => i.name.toLowerCase() === name.toLowerCase())) { toast('An item with this name already exists, pick it from the list', false); return; }
+    created = { id: rtId('ri'), name, category: rtV('rt-cat'), unit: rtV('rt-unit'), reorderAt: +rtV('rt-reorder') || 0, active: true, notes: '' };
+    D.items.push(created); itemId = created.id;
+  }
+  const rec = { itemId, kind: 'in', date: rtV('rt-date'), qty, unitCost: Math.round(unitCost * 10000) / 10000, supplier: rtV('rt-supplier').trim(), ref: rtV('rt-ref').trim(), notes: rtV('rt-notes').trim() };
+  if (mid) {
+    const old = D.moves.find(x => x.id === mid);
+    if (rtStock(itemId, mid) + qty < -1e-9) { toast('That would make stock negative, because some of it has already been used', false); return; }
+    Object.assign(old, rec, { editedAt: new Date().toISOString() });
+  } else D.moves.push(Object.assign({ id: rtId('rm'), by: rtUser(), at: new Date().toISOString() }, rec));
+  rtClose(); rtSave();
+  const it = rtItem(itemId);
+  toast(`${rtQty(qty)} ${it.unit} added to ${it.name}`);
+}
+
+// Use / damaged / stock correction
+function rtOpenUse(itemId, moveId) {
+  const D = rtData();
+  if (!D.items.length) { toast('Receive some stock first', false); return; }
+  const m = moveId ? D.moves.find(x => x.id === moveId) : null;
+  const sel = m ? m.itemId : itemId, kind = m ? m.kind : 'use';
+  const shown = m && m.kind === 'adj' ? Math.round((rtStock(m.itemId, m.id) + m.qty) * 1000) / 1000 : (m ? m.qty : '');
+  rtOpenModal(`
+    <div class="modal-title">${m ? 'Edit movement' : 'Use / adjust stock'}</div>
+    <input type="hidden" id="rt-move-id" value="${m ? m.id : ''}">
+    <div class="form-group"><label class="lbl">Item</label><select class="inp" id="rt-item" onchange="rtUseHint()" ${m ? 'disabled' : ''}>${rtItemOpts(sel, false)}</select></div>
+    <div class="form-row form-row-2">
+      <div class="form-group"><label class="lbl">What happened</label><select class="inp" id="rt-kind" onchange="rtUseHint()" ${m ? 'disabled' : ''}>
+        <option value="use" ${kind === 'use' ? 'selected' : ''}>Used (canning run, samples…)</option>
+        <option value="waste" ${kind === 'waste' ? 'selected' : ''}>Damaged / wasted</option>
+        <option value="adj" ${kind === 'adj' ? 'selected' : ''}>Stock correction (recount)</option></select></div>
+      <div class="form-group"><label class="lbl">Date</label><input class="inp" id="rt-date" type="date" value="${m ? rtEsc(m.date) : rtToday()}"></div>
+    </div>
+    <div class="form-group"><label class="lbl" id="rt-qty-lbl">Quantity</label><input class="inp" id="rt-qty" type="number" min="0" step="any" placeholder="0" value="${shown}"></div>
+    <div id="rt-hint" style="font-size:13px;color:var(--muted);margin:-6px 0 14px;"></div>
+    <div class="form-group"><label class="lbl">Notes (optional)</label><input class="inp" id="rt-notes" value="${m ? rtEsc(m.notes || '') : ''}" placeholder="e.g. canning run, batch 54 · dented cans · recount by Ravi"></div>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="rtClose()">Cancel</button><button class="btn btn-primary" onclick="rtSaveUse()">${m ? 'Save' : 'Record'}</button></div>`, 480);
+  rtUseHint();
+}
+function rtUseHint() {
+  const id = rtV('rt-item'), kind = rtV('rt-kind'), it = rtItem(id), mid = rtV('rt-move-id');
+  document.getElementById('rt-qty-lbl').textContent = kind === 'adj' ? 'Counted stock now' : 'Quantity ' + (kind === 'waste' ? 'wasted' : 'used');
+  document.getElementById('rt-hint').textContent = it ? `Currently in stock: ${rtQty(rtStock(id, mid))} ${it.unit}` : '';
+}
+function rtSaveUse() {
+  const D = rtData(), mid = rtV('rt-move-id'), id = rtV('rt-item'), kind = rtV('rt-kind'), q = rtV('rt-qty');
+  const it = rtItem(id);
+  if (!it) { toast('Choose the item', false); return; }
+  if (q === '' || +q < 0 || (kind !== 'adj' && !(+q > 0))) { toast('Enter a valid quantity', false); return; }
+  if (!rtV('rt-date')) { toast('Enter the date', false); return; }
+  const base = rtStock(id, mid);
+  let qty = +q;
+  if (kind === 'adj') { qty = Math.round((+q - base) * 1000) / 1000; if (qty === 0) { toast('The count matches the stock already recorded, nothing to correct', false); return; } }
+  else if (qty > base + 1e-9) { toast(`Only ${rtQty(base)} ${it.unit} in stock`, false); return; }
+  const rec = { itemId: id, kind, date: rtV('rt-date'), qty, unitCost: Math.round(rtAvgCost(id) * 10000) / 10000, notes: rtV('rt-notes').trim() };
+  if (mid) Object.assign(D.moves.find(x => x.id === mid), rec, { editedAt: new Date().toISOString() });
+  else D.moves.push(Object.assign({ id: rtId('rm'), by: rtUser(), at: new Date().toISOString() }, rec));
+  rtClose(); rtSave();
+  toast(kind === 'adj' ? `${it.name} corrected to ${rtQty(+q)} ${it.unit}` : `${rtQty(qty)} ${it.unit} of ${it.name} recorded`);
+}
+
+function rtEditMove(id) { const m = rtData().moves.find(x => x.id === id); if (!m) return; if (m.kind === 'in') rtOpenReceive('', id); else rtOpenUse('', id); }
+function rtDeleteMove(id) {
+  const D = rtData(), m = D.moves.find(x => x.id === id); if (!m) return;
+  const it = rtItem(m.itemId);
+  if (rtStock(m.itemId, id) < -1e-9) { toast('Deleting this would make stock negative, because later movements depend on it', false); return; }
+  if (!confirm(`Delete this ${RT_KINDS[m.kind][0].toLowerCase()} entry (${rtQty(Math.abs(rtSigned(m)))} ${it ? it.unit : ''} of ${it ? it.name : 'item'}, ${fmtDate(m.date)})? Stock on hand will change accordingly.`)) return;
+  D.moves = D.moves.filter(x => x.id !== id);
+  rtSave(); toast('Entry deleted');
+}
+
+function rtOpenItem(id) {
+  const it = rtItem(id); if (!it) return;
+  rtOpenModal(`
+    <div class="modal-title">Edit item</div>
+    <input type="hidden" id="rt-item-id" value="${it.id}">
+    <div class="form-group"><label class="lbl">Name</label><input class="inp" id="rt-name" value="${rtEsc(it.name)}"></div>
+    <div class="form-row form-row-2">
+      <div class="form-group"><label class="lbl">Category</label><select class="inp" id="rt-cat">${rtCatOpts(it.category)}</select></div>
+      <div class="form-group"><label class="lbl">Counted in</label><select class="inp" id="rt-unit">${rtUnitOpts(it.unit)}</select></div>
+    </div>
+    <div class="form-group"><label class="lbl">Reorder when stock falls to</label><input class="inp" id="rt-reorder" type="number" min="0" value="${it.reorderAt || ''}" placeholder="Optional"></div>
+    <div class="form-group"><label class="lbl">Notes</label><input class="inp" id="rt-notes" value="${rtEsc(it.notes || '')}" placeholder="e.g. 440 ml sleek, plain, supplier lot"></div>
+    <label style="display:flex;gap:8px;align-items:center;font-size:14px;cursor:pointer;margin-bottom:6px;"><input type="checkbox" id="rt-active" ${it.active !== false ? 'checked' : ''}> Active (untick to hide it once you stop using it)</label>
+    <div class="modal-actions"><button class="btn btn-ghost" onclick="rtClose()">Cancel</button><button class="btn btn-primary" onclick="rtSaveItem()">Save</button></div>`, 460);
+}
+function rtSaveItem() {
+  const it = rtItem(rtV('rt-item-id')); if (!it) return;
+  const name = rtV('rt-name').trim();
+  if (!name) { toast('Give the item a name', false); return; }
+  if (rtData().items.some(i => i.id !== it.id && i.name.toLowerCase() === name.toLowerCase())) { toast('Another item already has this name', false); return; }
+  Object.assign(it, { name, category: rtV('rt-cat'), unit: rtV('rt-unit'), reorderAt: +rtV('rt-reorder') || 0, notes: rtV('rt-notes').trim(), active: document.getElementById('rt-active').checked });
+  rtClose(); rtSave(); toast('Item updated');
+}
+
 // ── Nav ───────────────────────────────────────────────────────────────────────
 const TABS = [
   { id:'dashboard', label:'Dashboard',     icon:'🏠' },
@@ -801,6 +1086,7 @@ const TABS = [
   { id:'tanks',     label:'Tanks',         icon:'<svg width="18" height="22" viewBox="0 0 64 124" fill="none" xmlns="http://www.w3.org/2000/svg"><line x1="22" y1="108" x2="16" y2="120" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><line x1="42" y1="108" x2="48" y2="120" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><line x1="12" y1="120" x2="20" y2="120" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><line x1="44" y1="120" x2="52" y2="120" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><polygon points="9.5,88 54.5,88 32,108" fill="currentColor" opacity="0.5"/><rect x="9.5" y="22" width="45" height="66" fill="currentColor" opacity="0.25"/><rect x="9.5" y="22" width="45" height="66" stroke="currentColor" stroke-width="3"/><path d="M9.5 22 Q9.5 4 32 4 Q54.5 4 54.5 22" fill="currentColor" opacity="0.4" stroke="currentColor" stroke-width="3"/><ellipse cx="32" cy="22" rx="22.5" ry="5" fill="currentColor" opacity="0.6"/><rect x="28" y="108" width="8" height="6" rx="1" fill="currentColor"/></svg>' },
   { id:'raw',       label:'Raw Materials', icon:'🌾' },
   { id:'beer_inv',  label:'Beer Inventory',icon:'🍺' },
+  { id:'retail',    label:'Retail Inventory', icon:'🥫' },
   { id:'schedule',  label:'Schedule',      icon:'📅' },
   { id:'beers',     label:'Beers',         icon:'🍻' },
 ];
@@ -896,6 +1182,7 @@ function renderContent() {
   if (currentTab==='tanks')     c.innerHTML = renderTanks();
   if (currentTab==='raw')       c.innerHTML = renderRaw();
   if (currentTab==='beer_inv')  c.innerHTML = renderBeerInv();
+  if (currentTab==='retail')    c.innerHTML = renderRetail();
   if (currentTab==='schedule')  c.innerHTML = renderSchedule();
   if (currentTab==='beers')     c.innerHTML = renderBeers();
 }
