@@ -5620,6 +5620,11 @@ function reverseRMWaste(id) {
   state.rmWastage = state.rmWastage.filter(x=>x.id!==id);
   saveState(b ? ['rawMaterials','rmWastage'] : ['rmWastage']); renderContent(); toast('Wastage reversed');
 }
+function rwGst(w) {
+  const rm = state.rawMaterials.find(x=>x.id===w.rmId); const lot = rm && (rm.batches||[]).find(x=>x._bid===w.bid);
+  return (lot && lot.gstPct) ? +lot.gstPct : 0;
+}
+function rwGross(w) { const g = rwGst(w); return g ? (w.qty||0)*(w.cost||0)*(1+g/100) : (w.value||0); }
 function renderRMWastage() {
   stBackfillWastage();
   const all = [...(state.rmWastage||[])].sort((a,b)=>(b.date||'').localeCompare(a.date||'') || (b.at||'').localeCompare(a.at||''));
@@ -5627,6 +5632,8 @@ function renderRMWastage() {
   const months = [...new Set(all.map(w=>(w.date||'').slice(0,7)))].filter(Boolean);
   const rows = month==='all' ? all : all.filter(w=>(w.date||'').startsWith(month));
   const total = rows.reduce((s,w)=>s+(w.value||0),0);
+  const totalGross = rows.reduce((s,w)=>s+rwGross(w),0);
+  const inr = n => '₹'+Math.round(n).toLocaleString('en-IN');
   const byReason = {}; rows.forEach(w=>{ byReason[w.reason]=(byReason[w.reason]||0)+(w.value||0); });
   return `
     <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
@@ -5634,19 +5641,21 @@ function renderRMWastage() {
         <option value="all" ${month==='all'?'selected':''}>All time</option>
         ${months.map(m=>`<option value="${m}" ${month===m?'selected':''}>${m}</option>`).join('')}
       </select>
-      <div style="font-size:13px;color:var(--muted);">${rows.length} entr${rows.length===1?'y':'ies'} · Value lost <strong style="color:var(--text);">₹${Math.round(total).toLocaleString('en-IN')}</strong>
+      <div style="font-size:13px;color:var(--muted);">${rows.length} entr${rows.length===1?'y':'ies'} · Value lost <strong style="color:var(--text);">${inr(total)}</strong> before GST · <strong style="color:var(--text);">${inr(totalGross)}</strong> incl. GST
         ${Object.keys(byReason).length?' · '+Object.entries(byReason).map(([k,v])=>`${k} ₹${Math.round(v).toLocaleString('en-IN')}`).join(' · '):''}</div>
     </div>
     ${rows.length===0 ? `<div style="color:var(--muted);font-size:14px;padding:24px 0;">No wastage recorded. Use the 📉 button on a batch in Inventory to record one.</div>` : `
     <div class="tbl-wrap"><table class="tbl" style="font-size:13px;">
-      <thead><tr><th>Date</th><th>Item</th><th>Batch</th><th>Location</th><th>Qty</th><th>Value</th><th>Reason</th><th>Notes</th><th></th></tr></thead>
+      <thead><tr><th>Date</th><th>Item</th><th>Batch</th><th>Location</th><th>Qty</th><th>Value (before GST)</th><th>GST</th><th>Value (incl. GST)</th><th>Reason</th><th>Notes</th><th></th></tr></thead>
       <tbody>${rows.map(w=>`<tr>
         <td>${w.date?fmtDate(w.date):'—'}</td>
         <td><strong>${w.name}</strong></td>
         <td>${w.batchNo||'—'}</td>
         <td>${w.location?w.location[0].toUpperCase()+w.location.slice(1):'—'}</td>
         <td>${w.qty} ${w.unit}</td>
-        <td>${w.value?'₹'+Math.round(w.value).toLocaleString('en-IN'):'—'}</td>
+        <td>${w.value?inr(w.value):'—'}</td>
+        <td style="color:var(--muted);">${rwGst(w)?rwGst(w)+'%':'—'}</td>
+        <td>${w.value?inr(rwGross(w)):'—'}</td>
         <td>${w.reason||'—'}</td>
         <td style="color:var(--muted);">${w.notes||''}</td>
         <td>${w.stId ? '<span style="font-size:11px;color:var(--muted);" title="Logged from a stock take — change the count by editing that stock take">via stock take</span>' : `<button class="btn btn-ghost btn-sm" onclick="reverseRMWaste('${w.id}')" title="Reverse — adds the quantity back to the batch">↩</button>`}</td>
