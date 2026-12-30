@@ -6210,6 +6210,7 @@ function stTabsHtml(st) {
   return ['All',...stPresent(st)].map(catTab).join('');
 }
 function renderActiveStockTake(st) {
+  if (stSyncLines(st)) saveState(['stockTakes']);
   const present = stPresent(st);
   if (stCat !== 'All' && !present.includes(stCat)) stCat = 'All';
   const shown = st.lines.filter(l => stCat==='All' || (l.category||'Other')===stCat);
@@ -6264,6 +6265,45 @@ function renderActiveStockTake(st) {
 }
 
 function stBatchQty(r, b) { return r.category==='Malt' ? (b.warehouseQty||0)+(b.breweryQty||0) : (b.qty||0); }
+// A stock take in progress follows the live stock: expected quantities, units,
+// costs, batch details and newly delivered / used-up batches are refreshed from
+// Raw Materials, so changes made after the count was started are picked up.
+// Counts already typed in are kept. Returns true if anything changed.
+function stSyncLines(st) {
+  if (!st || st.status !== 'In Progress') return false;
+  let changed = false;
+  const upd = (l, k, v) => { if (l[k] !== v) { l[k] = v; changed = true; } };
+  const keep = [];
+  st.lines.forEach(l => {
+    const r = state.rawMaterials.find(x => x.id === l.rmId);
+    if (!r) { if (l.actual != null) keep.push(l); else changed = true; return; }
+    if (l.batchBid) {
+      const b = (r.batches||[]).find(x => x._bid === l.batchBid);
+      const q = b ? Math.round(stBatchQty(r,b)*1000)/1000 : 0;
+      if (!b || (q <= 0 && l.actual == null)) { changed = true; return; }   // batch gone / used up and not counted
+      upd(l,'expected',q); upd(l,'unit',r.unit); upd(l,'name',r.name); upd(l,'category',r.category);
+      upd(l,'batchNo',b.batchNo||''); upd(l,'deliveryDate',b.deliveryDate||''); upd(l,'lastCost',b.cost||0);
+    } else {
+      rmStatus(r); upd(l,'expected',rmStatus(r).total); upd(l,'unit',r.unit); upd(l,'name',r.name); upd(l,'category',r.category);
+    }
+    if (l.actual != null) upd(l,'variance', l.actual - l.expected);
+    keep.push(l);
+  });
+  // batches delivered since the stock take started
+  state.rawMaterials.forEach(r => {
+    rmStatus(r);
+    (r.batches||[]).filter(b => stBatchQty(r,b) > 0 && b._bid && !keep.some(l => l.rmId===r.id && l.batchBid===b._bid)).forEach(b => {
+      keep.push({ key: r.id+'|'+b._bid, rmId: r.id, batchBid: b._bid, batchNo: b.batchNo||'', deliveryDate: b.deliveryDate||'',
+        name: r.name, category: r.category, unit: r.unit, expected: Math.round(stBatchQty(r,b)*1000)/1000, actual: null, variance: null, lastCost: b.cost||0 });
+      changed = true;
+    });
+  });
+  // an item that was listed once with no batch but now has batches: drop the placeholder if uncounted
+  const out = keep.filter(l => !( !l.batchBid && l.actual == null && keep.some(o => o.rmId===l.rmId && o.batchBid) ));
+  if (out.length !== keep.length) changed = true;
+  if (changed || out.length !== st.lines.length) { st.lines = out; changed = true; }
+  return changed;
+}
 function stLineKey(l) { return l.key || (l.rmId + '|'); }
 function startStockTake() {
   const today = new Date().toISOString().slice(0,10);
@@ -6323,6 +6363,7 @@ function updateSTLine(stId, key, val) {
 function completeStockTake(id) {
   const st = state.stockTakes.find(s=>s.id===id);
   if(!st) return;
+  stSyncLines(st);
   const counted = st.lines.filter(l=>l.actual!=null).length;
   if(counted===0){toast('Count at least one item before completing',false);return;}
   if(!confirm(`Complete stock take? ${counted} of ${st.lines.length} items counted. Stock levels will be updated to actual counts.`)) return;
