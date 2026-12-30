@@ -5621,6 +5621,7 @@ function reverseRMWaste(id) {
   saveState(b ? ['rawMaterials','rmWastage'] : ['rmWastage']); renderContent(); toast('Wastage reversed');
 }
 function renderRMWastage() {
+  stBackfillWastage();
   const all = [...(state.rmWastage||[])].sort((a,b)=>(b.date||'').localeCompare(a.date||'') || (b.at||'').localeCompare(a.at||''));
   const month = window._rwMonth || 'all';
   const months = [...new Set(all.map(w=>(w.date||'').slice(0,7)))].filter(Boolean);
@@ -6324,6 +6325,17 @@ function stSyncWastage(st) {
     });
   });
 }
+// Make sure every completed stock take's shortfalls are in the Wastage list (covers takes completed before this existed).
+function stBackfillWastage() {
+  let changed = false;
+  (state.stockTakes||[]).filter(st=>st.status==='Completed').forEach(st => {
+    const want = st.lines.filter(l=>l.actual!=null && l.variance<0).map(l=>'wst'+st.id+'-'+stLineKey(l)+':'+Math.round(-l.variance*1000)/1000).sort().join('|');
+    const have = (state.rmWastage||[]).filter(w=>w.stId===st.id).map(w=>w.id+':'+w.qty).sort().join('|');
+    if (want !== have) { stSyncWastage(st); changed = true; }
+  });
+  if (changed) saveState(['rmWastage']);
+  return changed;
+}
 function stLineKey(l) { return l.key || (l.rmId + '|'); }
 function startStockTake() {
   const today = new Date().toISOString().slice(0,10);
@@ -6490,7 +6502,7 @@ function saveStockTakeEdit() {
   const vals = window._stEditVals || {};
   const changes = st.lines.filter(l => { const k = stLineKey(l); return k in vals && vals[k] != null && vals[k] !== l.actual; });
   const dateNew = document.getElementById('st-edit-date').value || st.date, byNew = document.getElementById('st-edit-by').value;
-  if (!changes.length && dateNew===st.date && byNew===(st.doneBy||'')) { toast('No changes to save'); openStockTakeView(st.id); return; }
+  if (!changes.length && dateNew===st.date && byNew===(st.doneBy||'')) { stSyncWastage(st); saveState(['rmWastage']); toast('No count changes — Wastage refreshed'); openStockTakeView(st.id); return; }
   if (changes.length && !confirm(`Update ${changes.length} count${changes.length!==1?'s':''}? Stock will be adjusted by the difference.`)) return;
   let touched = false;
   changes.forEach(l => {
