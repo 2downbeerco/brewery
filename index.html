@@ -5648,7 +5648,7 @@ function renderRMWastage() {
         <td>${w.value?'₹'+Math.round(w.value).toLocaleString('en-IN'):'—'}</td>
         <td>${w.reason||'—'}</td>
         <td style="color:var(--muted);">${w.notes||''}</td>
-        <td><button class="btn btn-ghost btn-sm" onclick="reverseRMWaste('${w.id}')" title="Reverse — adds the quantity back to the batch">↩</button></td>
+        <td>${w.stId ? '<span style="font-size:11px;color:var(--muted);" title="Logged from a stock take — change the count by editing that stock take">via stock take</span>' : `<button class="btn btn-ghost btn-sm" onclick="reverseRMWaste('${w.id}')" title="Reverse — adds the quantity back to the batch">↩</button>`}</td>
       </tr>`).join('')}</tbody>
     </table></div>`}
   `;
@@ -6307,6 +6307,23 @@ function stSyncLines(st) {
   if (changed || out.length !== st.lines.length) { st.lines = out; changed = true; }
   return changed;
 }
+// Shortfalls found in a stock take are logged in the Wastage tab (reason "Stock take").
+// Stock itself is adjusted by the stock take, so these entries are log-only.
+function stSyncWastage(st) {
+  state.rmWastage = (state.rmWastage||[]).filter(w => w.stId !== st.id);
+  st.lines.forEach(l => {
+    if (l.actual == null || !(l.variance < 0)) return;
+    const qty = Math.round(-l.variance*1000)/1000;
+    state.rmWastage.push({
+      id: 'wst'+st.id+'-'+stLineKey(l),
+      stId: st.id, date: st.date, rmId: l.rmId, name: l.name, category: l.category, unit: l.unit,
+      bid: l.batchBid||'', batchNo: l.batchNo||'', location: null, qty,
+      cost: l.lastCost||0, value: Math.round(qty*(l.lastCost||0)*100)/100,
+      reason: 'Stock take', notes: 'Stock take '+st.date+(st.doneBy?' · counted by '+st.doneBy:''),
+      at: new Date().toISOString()
+    });
+  });
+}
 function stLineKey(l) { return l.key || (l.rmId + '|'); }
 function startStockTake() {
   const today = new Date().toISOString().slice(0,10);
@@ -6417,7 +6434,8 @@ function completeStockTake(id) {
   });
 
   st.status = 'Completed';
-  saveState(stRMTouched ? ['stockTakes','rawMaterials'] : ['stockTakes']);
+  stSyncWastage(st);
+  saveState(stRMTouched ? ['stockTakes','rawMaterials','rmWastage'] : ['stockTakes','rmWastage']);
   renderContent();
   const variances = st.lines.filter(l=>l.variance!==0&&l.actual!=null).length;
   toast(`Stock take complete. ${variances} variance${variances!==1?'s':''} recorded.`);
@@ -6487,7 +6505,8 @@ function saveStockTakeEdit() {
     l.actual = nv; l.variance = Math.round((nv - l.expected)*1000)/1000;
   });
   st.date = dateNew; st.doneBy = byNew;
-  saveState(touched ? ['stockTakes','rawMaterials'] : ['stockTakes']);
+  stSyncWastage(st);
+  saveState(touched ? ['stockTakes','rawMaterials','rmWastage'] : ['stockTakes','rmWastage']);
   renderContent();
   toast(`Stock take updated${changes.length?` · ${changes.length} count${changes.length!==1?'s':''} changed`:''}`);
 }
