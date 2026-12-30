@@ -6196,17 +6196,23 @@ function renderStockTake() {
 
 let stCat = 'All';
 function setStCat(c) { stCat = c; renderContent(); }
-function renderActiveStockTake(st) {
+function stPresent(st) {
   const order = ['Malt','Hops','Yeast','Salts++','Other'];
-  const present = [...new Set(st.lines.map(l=>l.category||'Other'))].sort((a,b)=>{ const ia=order.indexOf(a), ib=order.indexOf(b); return (ia<0?99:ia)-(ib<0?99:ib) || a.localeCompare(b); });
-  if (stCat !== 'All' && !present.includes(stCat)) stCat = 'All';
-  const shown = st.lines.filter(l => stCat==='All' || (l.category||'Other')===stCat);
+  return [...new Set(st.lines.map(l=>l.category||'Other'))].sort((a,b)=>{ const ia=order.indexOf(a), ib=order.indexOf(b); return (ia<0?99:ia)-(ib<0?99:ib) || a.localeCompare(b); });
+}
+function stTabsHtml(st) {
   const catTab = (c) => {
     const ls = st.lines.filter(l => c==='All' || (l.category||'Other')===c);
     const done = ls.filter(l=>l.actual!=null).length;
     const full = done===ls.length && ls.length>0;
     return `<button class="btn btn-sm ${stCat===c?'btn-primary':'btn-ghost'}" onclick="setStCat('${c.replace(/'/g,"\\'")}')" style="border:none;padding:6px 14px;">${c} <span style="font-size:11px;opacity:.85;margin-left:4px;">${full?'✓ ':''}${done}/${ls.length}</span></button>`;
   };
+  return ['All',...stPresent(st)].map(catTab).join('');
+}
+function renderActiveStockTake(st) {
+  const present = stPresent(st);
+  if (stCat !== 'All' && !present.includes(stCat)) stCat = 'All';
+  const shown = st.lines.filter(l => stCat==='All' || (l.category||'Other')===stCat);
   return `
     <div class="card" style="border-color:var(--accent);">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px;">
@@ -6224,8 +6230,8 @@ function renderActiveStockTake(st) {
         <input class="inp" id="st-done-by" value="${st.doneBy||''}" placeholder="Name" style="max-width:240px;"
           oninput="updateStockTakeField(${st.id},'doneBy',this.value)">
       </div>
-      <div style="display:flex;gap:2px;background:var(--hover,#f1f1f1);border-radius:8px;padding:3px;width:fit-content;margin-bottom:14px;flex-wrap:wrap;">
-        ${['All',...present].map(catTab).join('')}
+      <div id="st-tabs" style="display:flex;gap:2px;background:var(--hover,#f1f1f1);border-radius:8px;padding:3px;width:fit-content;margin-bottom:14px;flex-wrap:wrap;">
+        ${stTabsHtml(st)}
       </div>
       <div class="tbl-wrap"><table class="tbl">
         <thead><tr>
@@ -6238,17 +6244,17 @@ function renderActiveStockTake(st) {
             const lossVal = variance!=null&&variance<0 ? Math.abs(variance)*(line.lastCost||0) : 0;
             const varColor = variance==null?'var(--muted)':variance<0?'var(--red)':variance>0?'var(--orange)':'var(--green)';
             const varText = variance==null?'—':(variance>0?'+':'')+variance.toFixed(2)+' '+line.unit;
-            return `<tr>
+            return `<tr id="st-r-${line.rmId}">
               <td><strong>${line.name}</strong></td>
               <td><span class="badge badge-gray" style="font-size:10px;">${line.category}</span></td>
               <td>${line.expected} ${line.unit}</td>
               <td>
                 <input class="inp inp-sm" type="number" step="0.01" value="${actual}" placeholder="count"
                   style="width:100px;"
-                  oninput="updateSTLine(${st.id},${line.rmId},+this.value)">
+                  oninput="updateSTLine(${st.id},${line.rmId},this.value===''?null:+this.value)">
               </td>
-              <td style="font-weight:600;color:${varColor};">${varText}</td>
-              <td style="font-size:13px;color:var(--red);">${lossVal>0?'₹'+lossVal.toFixed(2):'—'}</td>
+              <td class="st-var" style="font-weight:600;color:${varColor};">${varText}</td>
+              <td class="st-loss" style="font-size:13px;color:var(--red);">${lossVal>0?'₹'+lossVal.toFixed(2):'—'}</td>
             </tr>`;}).join('')}
         </tbody>
       </table></div>
@@ -6286,10 +6292,20 @@ function updateSTLine(stId, rmId, val) {
   const idx = st.lines.findIndex(l=>l.rmId===rmId);
   if (idx<0) return;
   st.lines[idx].actual = val;
-  st.lines[idx].variance = val - st.lines[idx].expected;
+  st.lines[idx].variance = val==null ? null : val - st.lines[idx].expected;
   saveState(['stockTakes']);
-  // re-render just the variance cell without full re-render for smoothness
-  renderContent();
+  // Update only this row's variance / loss cells and the tab counters, so the
+  // count box keeps focus (a full re-render would drop the cursor on every keystroke).
+  const line = st.lines[idx], row = document.getElementById('st-r-'+rmId);
+  if (row) {
+    const has = line.actual!=null && !(typeof val==='number' && isNaN(val));
+    const variance = has ? line.actual-line.expected : null;
+    const loss = variance!=null && variance<0 ? Math.abs(variance)*(line.lastCost||0) : 0;
+    const vc = row.querySelector('.st-var'), lc = row.querySelector('.st-loss');
+    if (vc) { vc.textContent = variance==null ? '—' : (variance>0?'+':'')+variance.toFixed(2)+' '+line.unit; vc.style.color = variance==null?'var(--muted)':variance<0?'var(--red)':variance>0?'var(--orange)':'var(--green)'; }
+    if (lc) lc.textContent = loss>0 ? '₹'+loss.toFixed(2) : '—';
+  }
+  const tabs = document.getElementById('st-tabs'); if (tabs) tabs.innerHTML = stTabsHtml(st);
 }
 
 function completeStockTake(id) {
