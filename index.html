@@ -6188,6 +6188,9 @@ function renderStockTake() {
         <div class="modal-title" id="st-view-title">Stock Take</div>
         <div id="st-view-body"></div>
         <div class="modal-actions">
+          <button class="btn btn-ghost" id="st-edit-btn" onclick="openStockTakeEdit()">✎ Edit</button>
+          <button class="btn btn-green" id="st-save-btn" style="display:none;" onclick="saveStockTakeEdit()">Save changes</button>
+          <button class="btn btn-ghost" id="st-edit-cancel" style="display:none;" onclick="openStockTakeView(window._stEditId)">Cancel edit</button>
           <button class="btn btn-ghost" onclick="document.getElementById('st-view-modal').style.display='none'">Close</button>
         </div>
       </div>
@@ -6428,12 +6431,75 @@ function cancelStockTake(id) {
   toast('Stock take cancelled');
 }
 
+// Move a batch's stock by `delta` (same rules as completing a stock take).
+function stApplyDelta(r, line, delta) {
+  const round3 = x => Math.round(x*1000)/1000;
+  delta = round3(delta); if (delta === 0) return false;
+  let b = line.batchBid ? (r.batches||[]).find(x=>x._bid===line.batchBid) : null;
+  if (!b && r.batches && r.batches.length) b = [...r.batches].sort((x,y)=>(y.deliveryDate||'').localeCompare(x.deliveryDate||''))[0];
+  if (!b) { r.batches = [{ batchNo:'ST-edit', deliveryDate:new Date().toISOString().slice(0,10), cost:r.lastCost||0, ...(r.category==='Malt'?{warehouseQty:0,breweryQty:Math.max(0,delta)}:{qty:Math.max(0,delta)}) }]; rmStatus(r); return true; }
+  if (r.category==='Malt') {
+    if (delta > 0) b.breweryQty = round3((b.breweryQty||0)+delta);
+    else { let need = -delta; const fb = Math.min(need, b.breweryQty||0); b.breweryQty = round3((b.breweryQty||0)-fb); need = round3(need-fb); if (need>0) b.warehouseQty = Math.max(0, round3((b.warehouseQty||0)-need)); }
+  } else b.qty = Math.max(0, round3((b.qty||0)+delta));
+  rmStatus(r); return true;
+}
+function openStockTakeEdit() {
+  const st = state.stockTakes.find(s=>s.id===window._stEditId);
+  if (!st || st.status!=='Completed') return;
+  window._stEditVals = {};
+  document.getElementById('st-edit-btn').style.display='none'; document.getElementById('st-save-btn').style.display=''; document.getElementById('st-edit-cancel').style.display='';
+  document.getElementById('st-view-title').textContent = `Edit ${fmtDate(st.date)} Stock Take`;
+  document.getElementById('st-view-body').innerHTML = `
+    <div style="font-size:12px;color:var(--muted);margin-bottom:12px;">Change a count and Save: stock is adjusted by the <strong>difference</strong> to the batch counted, so anything used or received since is not disturbed. Leave a box as it is to keep the count. Items that weren't counted can be counted here too.</div>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:12px;">
+      <label style="font-size:11px;color:var(--muted);">Date<br><input type="date" class="inp inp-sm" id="st-edit-date" value="${st.date}"></label>
+      <label style="font-size:11px;color:var(--muted);">Counted by<br><input class="inp inp-sm" id="st-edit-by" value="${(st.doneBy||'').replace(/"/g,'&quot;')}" style="width:180px;"></label>
+    </div>
+    <div class="tbl-wrap"><table class="tbl">
+      <thead><tr><th>Item</th><th>Batch no.</th><th>Delivered</th><th>Expected</th><th>Count</th></tr></thead>
+      <tbody>${st.lines.map(l=>{ const k = stLineKey(l); return `<tr>
+        <td><strong>${l.name}</strong></td><td style="font-size:12px;">${l.batchNo||'—'}</td>
+        <td style="font-size:12px;white-space:nowrap;">${l.deliveryDate?fmtDate(l.deliveryDate):'—'}</td>
+        <td>${l.expected} ${l.unit}</td>
+        <td><input class="inp inp-sm" type="number" step="0.01" style="width:100px;" value="${l.actual!=null?l.actual:''}" placeholder="not counted"
+          oninput="window._stEditVals['${k.replace(/'/g,"\\'")}']=this.value===''?null:+this.value"> ${l.unit}</td></tr>`; }).join('')}
+      </tbody></table></div>`;
+}
+function saveStockTakeEdit() {
+  const st = state.stockTakes.find(s=>s.id===window._stEditId);
+  if (!st) return;
+  const vals = window._stEditVals || {};
+  const changes = st.lines.filter(l => { const k = stLineKey(l); return k in vals && vals[k] != null && vals[k] !== l.actual; });
+  const dateNew = document.getElementById('st-edit-date').value || st.date, byNew = document.getElementById('st-edit-by').value;
+  if (!changes.length && dateNew===st.date && byNew===(st.doneBy||'')) { toast('No changes to save'); openStockTakeView(st.id); return; }
+  if (changes.length && !confirm(`Update ${changes.length} count${changes.length!==1?'s':''}? Stock will be adjusted by the difference.`)) return;
+  let touched = false;
+  changes.forEach(l => {
+    const r = state.rawMaterials.find(x=>x.id===l.rmId); const nv = vals[stLineKey(l)];
+    if (r) {
+      let delta;
+      if (l.actual != null) delta = nv - l.actual;                       // already applied once: apply only the change
+      else { const b = l.batchBid ? (r.batches||[]).find(x=>x._bid===l.batchBid) : null; delta = nv - (b ? stBatchQty(r,b) : rmStatus(r).total); }  // first count of this line
+      if (stApplyDelta(r, l, delta)) touched = true;
+    }
+    if (l.actual == null) { /* first count */ }
+    l.actual = nv; l.variance = Math.round((nv - l.expected)*1000)/1000;
+  });
+  st.date = dateNew; st.doneBy = byNew;
+  saveState(touched ? ['stockTakes','rawMaterials'] : ['stockTakes']);
+  renderContent();
+  toast(`Stock take updated${changes.length?` · ${changes.length} count${changes.length!==1?'s':''} changed`:''}`);
+}
+
 function openStockTakeView(id) {
   const st = state.stockTakes.find(s=>s.id===id);
   if(!st) return;
   const variances = st.lines.filter(l=>l.variance!==0&&l.actual!=null);
   const totalLoss = st.lines.reduce((s,l)=>s+(l.variance<0?Math.abs(l.variance)*(l.lastCost||0):0),0);
 
+  window._stEditId = id;
+  document.getElementById('st-edit-btn').style.display=''; document.getElementById('st-save-btn').style.display='none'; document.getElementById('st-edit-cancel').style.display='none';
   document.getElementById('st-view-title').textContent = `${fmtDate(st.date)} Stock Take — ${st.doneBy||''}`;
   document.getElementById('st-view-body').innerHTML = `
     ${totalLoss>0?`<div style="background:#FEE2E2;border:1px solid #FCA5A5;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:13px;color:var(--red);">
