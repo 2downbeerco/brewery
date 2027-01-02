@@ -6187,7 +6187,7 @@ function renderStockTake() {
         <div class="section-title" style="margin-bottom:12px;">History</div>
         ${takes.filter(t=>t.status==='Completed').map(st=>{
           const variances = st.lines.filter(l=>l.variance!==0);
-          const totalWastage = st.lines.reduce((s,l)=>s+(l.variance<0?Math.abs(l.variance)*(l.lastCost||0):0),0);
+          const totalWastage = stTotalLoss(st);
           return `
           <div class="card" style="margin-bottom:10px;cursor:pointer;" onclick="openStockTakeView(${st.id})">
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
@@ -6238,6 +6238,7 @@ function renderActiveStockTake(st) {
   const present = stPresent(st);
   if (stCat !== 'All' && !present.includes(stCat)) stCat = 'All';
   const shown = st.lines.filter(l => stCat==='All' || (l.category||'Other')===stCat);
+  const lossMapAll = stLossMap(st);
   return `
     <div class="card" style="border-color:var(--accent);">
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;flex-wrap:wrap;gap:8px;">
@@ -6260,14 +6261,13 @@ function renderActiveStockTake(st) {
       </div>
       <div class="tbl-wrap"><table class="tbl">
         <thead><tr>
-          <th>Item</th><th>Batch no.</th><th>Delivered</th><th>Expected</th><th>Actual Count</th><th>Variance</th><th>Est. Loss Value</th>
+          <th>Item</th><th>Batch no.</th><th>Delivered</th><th>Expected</th><th>Actual Count</th><th>Variance</th><th>Loss / Gain Value</th>
         </tr></thead>
         <tbody>
           ${shown.map((line)=>{
             const idx = st.lines.indexOf(line);
             const actual = line.actual!=null?line.actual:'';
             const variance = line.actual!=null ? line.actual-line.expected : null;
-            const lossVal = variance!=null&&variance<0 ? Math.abs(variance)*(line.lastCost||0) : 0;
             const varColor = variance==null?'var(--muted)':variance<0?'var(--red)':variance>0?'var(--orange)':'var(--green)';
             const varText = variance==null?'—':(variance>0?'+':'')+variance.toFixed(2)+' '+line.unit;
             return `<tr id="st-r-${idx}">
@@ -6281,7 +6281,7 @@ function renderActiveStockTake(st) {
                   oninput="updateSTLine(${st.id},'${stLineKey(line).replace(/'/g,"\\'")}',this.value===''?null:+this.value)">
               </td>
               <td class="st-var" style="font-weight:600;color:${varColor};">${varText}</td>
-              <td class="st-loss" style="font-size:13px;color:var(--red);">${lossVal>0?'₹'+lossVal.toFixed(2):'—'}</td>
+              <td class="st-loss" style="font-size:13px;">${stLossCell(lossMapAll[idx], line.unit)}</td>
             </tr>`;}).join('')}
         </tbody>
       </table></div>
@@ -6328,19 +6328,55 @@ function stSyncLines(st) {
   if (changed || out.length !== st.lines.length) { st.lines = out; changed = true; }
   return changed;
 }
+// Loss / gain valuation for a stock take. Batches of the SAME item are netted against each other:
+// if one batch is short and another batch of that item is over by a similar amount, the brewer simply
+// used the other batch — that part is a batch swap, not wastage. Only the net shortfall is a loss
+// (valued at the cost of the short batches); overs are shown as a gain value for information.
+function stLossMap(st) {
+  const map = {}, groups = {};
+  st.lines.forEach((l,i) => {
+    if (l.actual == null || (typeof l.actual==='number' && isNaN(l.actual))) return;
+    const v = l.actual - l.expected;
+    (groups[l.rmId] = groups[l.rmId] || []).push({ l, i, neg: v<0 ? -v : 0, pos: v>0 ? v : 0 });
+  });
+  Object.values(groups).forEach(g => {
+    const totNeg = g.reduce((s,x)=>s+x.neg,0), totPos = g.reduce((s,x)=>s+x.pos,0);
+    const offset = Math.min(totNeg, totPos), net = totNeg - offset;
+    g.forEach(x => {
+      const cost = x.l.lastCost||0;
+      const lossQty = x.neg>0 && totNeg>0 ? x.neg*net/totNeg : 0;
+      map[x.i] = { lossQty: Math.round(lossQty*1000)/1000, lossVal: lossQty*cost, gainVal: x.pos*cost, gainQty: x.pos,
+                   offsetQty: x.neg>0 && totNeg>0 ? Math.round(x.neg*offset/totNeg*1000)/1000 : 0, negQty: x.neg };
+    });
+  });
+  return map;
+}
+function stLossCell(m, unit) {
+  if (!m) return '—';
+  const inr = n => '₹'+n.toFixed(2);
+  if (m.negQty>0) {
+    const note = m.offsetQty>0 ? `<div style="font-size:11px;color:var(--muted);">${m.offsetQty} ${unit} offset by another batch</div>` : '';
+    return (m.lossVal>0 ? `<span style="color:var(--red);">${inr(m.lossVal)}</span>` : '<span style="color:var(--muted);">— no loss</span>') + note;
+  }
+  if (m.gainQty>0) return `<span style="color:var(--green);">+${inr(m.gainVal)} gain</span>`;
+  return '—';
+}
+function stTotalLoss(st) { const m = stLossMap(st); return Object.values(m).reduce((s,x)=>s+x.lossVal,0); }
 // Shortfalls found in a stock take are logged in the Wastage tab (reason "Stock take").
 // Stock itself is adjusted by the stock take, so these entries are log-only.
 function stSyncWastage(st) {
   state.rmWastage = (state.rmWastage||[]).filter(w => w.stId !== st.id);
-  st.lines.forEach(l => {
+  const lm = stLossMap(st);
+  st.lines.forEach((l,i) => {
     if (l.actual == null || !(l.variance < 0)) return;
-    const qty = Math.round(-l.variance*1000)/1000;
+    const qty = lm[i] ? lm[i].lossQty : 0;
+    if (!(qty > 0)) return;
     state.rmWastage.push({
       id: 'wst'+st.id+'-'+stLineKey(l),
       stId: st.id, date: st.date, rmId: l.rmId, name: l.name, category: l.category, unit: l.unit,
       bid: l.batchBid||'', batchNo: l.batchNo||'', location: null, qty,
       cost: l.lastCost||0, value: Math.round(qty*(l.lastCost||0)*100)/100,
-      reason: 'Stock take', notes: 'Stock take '+st.date+(st.doneBy?' · counted by '+st.doneBy:''),
+      reason: 'Stock take', notes: 'Stock take '+st.date+(st.doneBy?' · counted by '+st.doneBy:'')+(lm[i]&&lm[i].offsetQty>0?' · net of '+lm[i].offsetQty+' '+l.unit+' found in another batch':''),
       at: new Date().toISOString()
     });
   });
@@ -6349,7 +6385,8 @@ function stSyncWastage(st) {
 function stBackfillWastage() {
   let changed = false;
   (state.stockTakes||[]).filter(st=>st.status==='Completed').forEach(st => {
-    const want = st.lines.filter(l=>l.actual!=null && l.variance<0).map(l=>'wst'+st.id+'-'+stLineKey(l)+':'+Math.round(-l.variance*1000)/1000).sort().join('|');
+    const lm = stLossMap(st);
+    const want = st.lines.map((l,i)=>[l,i]).filter(([l,i])=>l.actual!=null && l.variance<0 && lm[i] && lm[i].lossQty>0).map(([l,i])=>'wst'+st.id+'-'+stLineKey(l)+':'+lm[i].lossQty).sort().join('|');
     const have = (state.rmWastage||[]).filter(w=>w.stId===st.id).map(w=>w.id+':'+w.qty).sort().join('|');
     if (want !== have) { stSyncWastage(st); changed = true; }
   });
@@ -6404,11 +6441,12 @@ function updateSTLine(stId, key, val) {
   if (row) {
     const has = line.actual!=null && !(typeof val==='number' && isNaN(val));
     const variance = has ? line.actual-line.expected : null;
-    const loss = variance!=null && variance<0 ? Math.abs(variance)*(line.lastCost||0) : 0;
-    const vc = row.querySelector('.st-var'), lc = row.querySelector('.st-loss');
+    const vc = row.querySelector('.st-var');
     if (vc) { vc.textContent = variance==null ? '—' : (variance>0?'+':'')+variance.toFixed(2)+' '+line.unit; vc.style.color = variance==null?'var(--muted)':variance<0?'var(--red)':variance>0?'var(--orange)':'var(--green)'; }
-    if (lc) lc.textContent = loss>0 ? '₹'+loss.toFixed(2) : '—';
   }
+  // Loss / gain depends on the other batches of the same item, so refresh every row of this item.
+  const lm = stLossMap(st);
+  st.lines.forEach((l,j) => { if (l.rmId!==line.rmId) return; const r2 = document.getElementById('st-r-'+j), c2 = r2 && r2.querySelector('.st-loss'); if (c2) c2.innerHTML = stLossCell(lm[j], l.unit); });
   const tabs = document.getElementById('st-tabs'); if (tabs) tabs.innerHTML = stTabsHtml(st);
 }
 
@@ -6547,7 +6585,8 @@ function openStockTakeView(id) {
   const st = state.stockTakes.find(s=>s.id===id);
   if(!st) return;
   const variances = st.lines.filter(l=>l.variance!==0&&l.actual!=null);
-  const totalLoss = st.lines.reduce((s,l)=>s+(l.variance<0?Math.abs(l.variance)*(l.lastCost||0):0),0);
+  const lossMapV = stLossMap(st);
+  const totalLoss = Object.values(lossMapV).reduce((s,x)=>s+x.lossVal,0);
 
   window._stEditId = id;
   document.getElementById('st-edit-btn').style.display=''; document.getElementById('st-save-btn').style.display='none'; document.getElementById('st-edit-cancel').style.display='none';
@@ -6557,11 +6596,11 @@ function openStockTakeView(id) {
       Total estimated wastage: <strong>₹${totalLoss.toFixed(2)}</strong>
     </div>`:'<div style="background:#DCFCE7;border:1px solid #86EFAC;border-radius:8px;padding:10px 14px;margin-bottom:16px;font-size:13px;color:var(--green);">✓ No wastage recorded</div>'}
     <div class="tbl-wrap"><table class="tbl">
-      <thead><tr><th>Item</th><th>Batch no.</th><th>Delivered</th><th>Expected</th><th>Actual</th><th>Variance</th><th>Loss Value</th></tr></thead>
+      <thead><tr><th>Item</th><th>Batch no.</th><th>Delivered</th><th>Expected</th><th>Actual</th><th>Variance</th><th>Loss / Gain Value</th></tr></thead>
       <tbody>${st.lines.filter(l=>l.actual!=null).map(line=>{
         const varColor = line.variance<0?'var(--red)':line.variance>0?'var(--orange)':'var(--green)';
         const varText = (line.variance>0?'+':'')+line.variance.toFixed(2)+' '+line.unit;
-        const lossVal = line.variance<0?'₹'+Math.abs(line.variance*(line.lastCost||0)).toFixed(2):'—';
+        const lossVal = stLossCell(lossMapV[st.lines.indexOf(line)], line.unit);
         return `<tr>
           <td><strong>${line.name}</strong></td>
           <td style="font-size:12px;">${line.batchNo||'—'}</td>
@@ -6569,7 +6608,7 @@ function openStockTakeView(id) {
           <td>${line.expected} ${line.unit}</td>
           <td>${line.actual} ${line.unit}</td>
           <td style="font-weight:600;color:${varColor};">${varText}</td>
-          <td style="color:var(--red);">${lossVal}</td>
+          <td>${lossVal}</td>
         </tr>`;}).join('')}
       </tbody>
     </table></div>`;
