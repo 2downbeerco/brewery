@@ -3421,7 +3421,18 @@ function updateFiltrationField(id, field, val, rmName, deductedField) {
   const prevDeducted = log[deductedField] || 0;
   const delta = val - prevDeducted;
   let rmTouched = false;
-  if (delta !== 0) {
+  if (delta > 0) {
+    // Deduct only what is actually in stock, and remember only that amount — so removing it later
+    // gives back exactly what was taken (not the typed quantity, which may have been more than stock).
+    const rm = state.rawMaterials.find(r=>r.name.toLowerCase()===rmName.toLowerCase());
+    if (!rm) { toast(`Raw material "${rmName}" not found — quantity recorded but stock not adjusted`, false); }
+    else {
+      const got = deductFromBatches(rm, delta) || 0;
+      rmStatus(rm);
+      log[deductedField] = prevDeducted + got; rmTouched = got > 0;
+      if (got < delta - 1e-9) toast(`Only ${got} ${rm.unit||''} of ${rmName} was in stock — deducted ${got}, not ${delta}`, false);
+    }
+  } else if (delta < 0) {
     rmTouched = adjustRMByDelta(rmName, delta);
     log[deductedField] = val;
   }
